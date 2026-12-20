@@ -11,6 +11,7 @@ Analyzes song title, artist, and genre to generate:
 import json
 import os
 import random
+import re
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -81,6 +82,34 @@ def _save_theme(theme: str):
         pass
 
 
+def sanitize_caption(raw_caption, song_title: str, artist: str, fallback_caption: str) -> str:
+    """Strips LLM special tokens (e.g. <bos>), broken hashtags, and ensures non-empty copy."""
+    if not isinstance(raw_caption, str):
+        return fallback_caption
+    text = re.sub(r"<\|[^|>]*\|>", "", raw_caption)
+    text = re.sub(r"<[a-zA-Z0-9_/\-]{1,24}>", "", text)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    # Remove corrupted hashtags (e.g. #ja3airam remnants) and collapse excess blanks
+    clean_lines = []
+    for line in text.splitlines():
+        tokens = []
+        for tok in line.split(" "):
+            if tok.startswith("#"):
+                tag = re.sub(r"[^a-zA-Z0-9_]", "", tok[1:])
+                if len(tag) >= 3 and not re.search(r"\d[a-z]", tag[1:]):
+                    tokens.append("#" + tag.lower())
+            else:
+                tokens.append(tok)
+        clean_lines.append(" ".join(t for t in tokens if t).strip())
+    cleaned = "\n".join(clean_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) < 40 or "#sukunlyrics" not in cleaned.lower():
+        return fallback_caption
+    if song_title and song_title.lower() not in cleaned.lower():
+        cleaned += f"\n\n🎵 {song_title}" + (f" — {artist}" if artist else "")
+    return cleaned
+
+
 def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -> dict:
     """
     Calls Gemini API to generate a fresh, song-matched visual world,
@@ -97,12 +126,15 @@ def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -
     )
     fallback_palette = random.choice(PALETTE_BY_MOOD.get(default_mood, PALETTE_BY_MOOD["romantic"]))
     fallback_hooks = [
-        "some melodies carry memories words never could.",
-        "2:14 am and this part still hits different.",
+        "someone just popped into your head, didn't they?",
+        "2:14 am and this line still hits different.",
+        "send this to them without saying a word.",
+        "some melodies carry feelings words never could.",
         "for the late night drives with nowhere to go.",
-        "when a 28 second song feels like an entire chapter.",
-        "silent rooms, loud feelings, and this track.",
     ]
+    song_tag = "#" + re.sub(r"[^a-z0-9]", "", song_title.lower()) if song_title else ""
+    artist_tag = "#" + re.sub(r"[^a-z0-9]", "", artist.lower()) if artist else ""
+    extra_tags = " ".join(t for t in (song_tag, artist_tag) if len(t) >= 4)
     fallback = {
         "mood": default_mood,
         "visual_theme": suggested_world,
@@ -115,10 +147,10 @@ def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -
         "start_rgb": fallback_palette["start_rgb"],
         "end_rgb":   fallback_palette["end_rgb"],
         "caption": (
-            f"Har alfaaz dil ko chhoo jaata hai... 🤍✨\n\n"
-            f"Save & share with someone special 🎧💫\n\n"
-            f"🎵 {song_title} — {artist}\n\n"
-            f"#sukunlyrics #hindilyrics #aestheticreels #lyricedit #bollywoodlyrics #2amthoughts #reelsindia"
+            f"Jiska naam dimaag mein aaya, usse bhej do ye 🤍\n\n"
+            f"Save for 2am & follow @sukun.lyrics for daily 28s lyric edits 🎧✨\n\n"
+            f"🎵 {song_title}" + (f" — {artist}" if artist else "") + f"\n\n"
+            f"#sukunlyrics #hindilyrics #aestheticreels #lyricedit #reelsindia {extra_tags}".strip()
         ),
     }
 
@@ -138,12 +170,12 @@ def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -
         "{\n"
         '  "mood": "sad" | "romantic" | "energetic" | "nostalgic",\n'
         '  "visual_theme": "3-5 word scene name",\n'
-        '  "pov_hook": "7-11 word delicate lowercase English/Hinglish relatable POV line (no emojis, ASCII only, e.g. \'2:14 am and this part still hits different.\')",\n'
+        '  "pov_hook": "5-9 word punchy lowercase scroll-stopping relatable POV hook (ASCII only, no emojis, e.g. \'someone just popped into your head, didnt they?\')",\n'
         '  "bg_search_query": "6-8 word YouTube search for clean aesthetic stock/b-roll footage WITHOUT lyrics or text overlays",\n'
         '  "bg_search_queries": ["query 1", "query 2", "query 3 (distinct natural/urban scene)"],\n'
         '  "start_rgb": [r, g, b],\n'
         '  "end_rgb": [r, g, b],\n'
-        '  "caption": "Multi-line Instagram Reels caption formatted with:\\n1) Emotional 1-line Hinglish lyric/feeling hook + emoji\\n2) Blank line + Save/Share CTA (e.g. Save & share with someone special)\\n3) Song credit line: 🎵 Song — Artist\\n4) 8-12 targeted hashtags including #sukunlyrics #hindilyrics #aestheticreels #reelsindia and song/artist tags"\n'
+        '  "caption": "Multi-line Instagram Reels caption formatted cleanly with NO special tokens:\\n1) Emotional 1-line Hinglish share-trigger hook + 1 emoji\\n2) Blank line + Save/Follow CTA mentioning @sukun.lyrics\\n3) Song credit line: 🎵 Song — Artist\\n4) Strictly 5-7 targeted lowercase hashtags including #sukunlyrics #hindilyrics #aestheticreels #reelsindia"\n'
         "}"
     )
 
@@ -160,7 +192,7 @@ def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.95,
+                        temperature=0.78,
                     ),
                 )
                 data = json.loads(resp.text.strip())
@@ -182,6 +214,8 @@ def analyze_song_aesthetic(song_title: str, artist: str = "", genre: str = "") -
         else:
             clean_pov = "".join(c for c in str(data["pov_hook"]).lower() if 32 <= ord(c) < 127).strip()
             data["pov_hook"] = clean_pov[:72] or fallback["pov_hook"]
+
+        data["caption"] = sanitize_caption(data.get("caption"), song_title, artist, fallback["caption"])
 
         queries = data.get("bg_search_queries") or []
         primary = data.get("bg_search_query", "")

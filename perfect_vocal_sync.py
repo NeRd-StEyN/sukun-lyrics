@@ -670,6 +670,21 @@ def extract_vocal_word_timings(
 
             if not align_words:
                 chorus_start = max(0.0, round(min(actual_start, max(0.0, audio_dur - window_sec)), 2))
+                drift = actual_start - lrc_guess
+                lyric_lines = []
+                for idx_l in range(s_idx, e_idx + 1):
+                    txt = (h_map.get(idx_l) or "").strip()
+                    if not txt:
+                        continue
+                    ls_t = lines[idx_l]["start"] + drift - chorus_start
+                    next_start = lines[idx_l + 1]["start"] if idx_l + 1 < len(lines) else (lines[idx_l]["start"] + 4.0)
+                    le_t = min(lines[idx_l].get("end") or (lines[idx_l]["start"] + 4.0), next_start) + drift - chorus_start
+                    if le_t <= ls_t + 0.4:
+                        le_t = ls_t + 3.0
+                    rs = max(0.0, ls_t)
+                    re_ = min(window_sec, le_t)
+                    if re_ > rs + 0.4 and rs < window_sec - 0.3:
+                        lyric_lines.append({"text": txt, "start": round(rs, 2), "end": round(re_, 2)})
                 ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                 slice_wav = os.path.splitext(audio_path)[0][:40] + f"_env_{int(chorus_start)}.wav"
                 subprocess.run(
@@ -687,11 +702,15 @@ def extract_vocal_word_timings(
                         os.remove(slice_wav)
                     except OSError:
                         pass
-                print(f"[Vocal Sync] ✓ Fast chorus hook @ {chorus_start}s (30fps visualizer envelopes ready)")
+                print(
+                    f"[Vocal Sync] ✓ Fast chorus hook @ {chorus_start}s "
+                    f"({len(lyric_lines)} smooth lyric lines + 30fps visualizer envelopes)"
+                )
                 return {
                     "chorus_start": chorus_start,
                     "duration": window_sec,
                     "words": [],
+                    "lyric_lines": lyric_lines,
                     "vocal_env": vocal_env,
                     "beat_env": beat_env,
                     "vocal_hit_ratio": 1.0,

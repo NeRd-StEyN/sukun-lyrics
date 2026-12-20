@@ -125,6 +125,7 @@ compose_studio_reel(
     bg_video_path = bg_path,
     audio_path    = audio_path,
     timed_words   = timed_words,
+    lyric_lines   = sync.get("lyric_lines"),
     start_sec     = chorus_start,
     total_sec     = REEL_DURATION,
     start_rgb     = start_rgb,

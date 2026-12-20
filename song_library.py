@@ -58,11 +58,15 @@ BASE_DIR     = os.path.dirname(__file__)
 HISTORY_FILE = os.path.join(BASE_DIR, "song_history.json")
 _HEADERS     = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-_SKIP_CHART_WORDS = (
-    "instrumental", "lofi", "lo-fi", "slowed", "reverb", "remix", "mashup",
-    "bhajan", "aarti", "chalisa", "mantra", "kirtan", "stotra", "meditation",
-    "ramayana", "mahabharat", "panchayat", "bgm", "theme", "ringtone", "karaoke",
-    "sitaram", "hanuman", "shiva", "krishna", "ganesh",
+_SKIP_CHART_RE = re.compile(
+    r"\b("
+    r"instrumental|lofi|lo-fi|slowed|reverb|remix|mashup|edm|bootleg|flip|"
+    r"bhajan|aarti|chalisa|mantra|kirtan|stotra|meditation|devotional|naat|hamd|"
+    r"ramayana|mahabharat|panchayat|bgm|theme|ost|ringtone|karaoke|dialogue|"
+    r"teaser|trailer|promo|sitaram|hanuman|krishna|shiva|ganesh|durga|radhe|"
+    r"shyam|mahadev|bholenath|parvati|mangal|shri|om|ram|jai\s+jai"
+    r")\b",
+    re.IGNORECASE,
 )
 
 _CURATION_BUCKETS = [
@@ -83,8 +87,13 @@ def _norm(text: str) -> str:
 
 def _clean_song_title(raw: str) -> str:
     t = html.unescape(raw or "")
-    t = re.sub(r"\s*[\(\[]\s*(?:From|Feat\.?|Ft\.?|Original|From\s+\").*?[\)\]]", "", t, flags=re.IGNORECASE)
-    t = re.sub(r"\s*-\s*(?:Hindi|Punjabi|Single|Film Version)\s*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(
+        r"\s*[\(\[]\s*(?:From|Feat\.?|Ft\.?|Original|Version|Full|Audio|Official|Lyrical|Male|Female|Sad|Reprise|Unplugged|Acoustic|Film|Hindi|Punjabi|Motion).*?[\)\]]",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"\s*-\s*(?:Hindi|Punjabi|Single|Film Version|Version\s*\d*|Title Track)\s*$", "", t, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -131,14 +140,14 @@ def save_last_used_song(title, state_file="last_song.txt"):
     _save_history(history)
 
 
-def _is_clean_candidate(title: str, artist: str, exclude_norm: set[str]) -> bool:
+def _is_clean_candidate(title: str, artist: str, exclude_norm: set[str], raw_context: str = "") -> bool:
     if not title or len(title) < 2 or not artist:
         return False
     nt = _norm(title)
     if not nt or nt in exclude_norm:
         return False
-    low = title.lower()
-    if any(w in low for w in _SKIP_CHART_WORDS):
+    haystack = f"{title} {raw_context}".strip()
+    if _SKIP_CHART_RE.search(haystack):
         return False
     return True
 
@@ -180,9 +189,10 @@ def _discover_gemini_tracks(exclude_norm: set[str], avoid_list: list[str], prefe
                 for it in items:
                     if not isinstance(it, dict):
                         continue
-                    title = _clean_song_title(it.get("title", ""))
+                    raw_title = html.unescape(str(it.get("title", "")))
+                    title = _clean_song_title(raw_title)
                     artist = html.unescape(str(it.get("artist", "")).strip())
-                    if _is_clean_candidate(title, artist, exclude_norm):
+                    if _is_clean_candidate(title, artist, exclude_norm, raw_context=raw_title):
                         out.append({
                             "title": title,
                             "artist": artist,
@@ -215,8 +225,9 @@ def _discover_jiosaavn_trending(exclude_norm: set[str]) -> list[dict]:
                 data = r.json()
                 if isinstance(data, list):
                     for row in data:
-                        title = _clean_song_title(row.get("title", ""))
+                        raw_title = html.unescape(row.get("title", ""))
                         sub = html.unescape(row.get("subtitle", ""))
+                        title = _clean_song_title(raw_title)
                         artist = sub.split(" - ")[0].split(",")[0].strip() if sub else ""
                         if not artist:
                             amap = (row.get("more_info") or {}).get("artistMap", {}).get("primary_artists") or []
@@ -224,6 +235,7 @@ def _discover_jiosaavn_trending(exclude_norm: set[str]) -> list[dict]:
                         items.append({
                             "title": title,
                             "artist": artist,
+                            "raw_context": f"{raw_title} {sub}",
                             "yt_query": f"{title} {artist} official audio",
                             "genre": "romantic" if lang == "hindi" else "energetic",
                             "language": lang,
@@ -233,7 +245,7 @@ def _discover_jiosaavn_trending(exclude_norm: set[str]) -> list[dict]:
                 pass
         _CACHE["jiosaavn"] = items
 
-    return [c for c in _CACHE["jiosaavn"] if _is_clean_candidate(c["title"], c["artist"], exclude_norm)]
+    return [c for c in _CACHE["jiosaavn"] if _is_clean_candidate(c["title"], c["artist"], exclude_norm, c.get("raw_context", ""))]
 
 
 def _discover_apple_india_charts(exclude_norm: set[str]) -> list[dict]:
@@ -245,7 +257,8 @@ def _discover_apple_india_charts(exclude_norm: set[str]) -> list[dict]:
             if r.status_code == 200:
                 entries = (r.json().get("feed") or {}).get("entry") or []
                 for e in entries:
-                    title = _clean_song_title((e.get("im:name") or {}).get("label", ""))
+                    raw_title = html.unescape((e.get("im:name") or {}).get("label", ""))
+                    title = _clean_song_title(raw_title)
                     artist = html.unescape((e.get("im:artist") or {}).get("label", "")).split("&")[0].split(",")[0].strip()
                     cat = ((e.get("category") or {}).get("attributes") or {}).get("label", "").lower()
                     if cat and not any(k in cat for k in allowed_cats):
@@ -253,6 +266,7 @@ def _discover_apple_india_charts(exclude_norm: set[str]) -> list[dict]:
                     items.append({
                         "title": title,
                         "artist": artist,
+                        "raw_context": raw_title,
                         "yt_query": f"{title} {artist} official audio",
                         "genre": "romantic" if "bollywood" in cat else "nostalgic",
                         "language": "hindi",
@@ -262,7 +276,7 @@ def _discover_apple_india_charts(exclude_norm: set[str]) -> list[dict]:
             pass
         _CACHE["apple"] = items
 
-    return [c for c in _CACHE["apple"] if _is_clean_candidate(c["title"], c["artist"], exclude_norm)]
+    return [c for c in _CACHE["apple"] if _is_clean_candidate(c["title"], c["artist"], exclude_norm, c.get("raw_context", ""))]
 
 
 def pick_random_song(exclude_title=None, exclude_titles=None, dynamic=True):

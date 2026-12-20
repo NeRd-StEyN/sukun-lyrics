@@ -27,14 +27,16 @@ if sys.platform == "win32":
 from song_library       import pick_random_song, get_last_used_song, save_last_used_song
 from lyrics_syncer      import fetch_synced_track
 from song_downloader    import download_song
-from smart_art_director import analyze_song_aesthetic
+from smart_art_director import analyze_song_aesthetic, sanitize_caption
 from auto_bg_manager    import fetch_dynamic_bg_clip
 from perfect_vocal_sync import extract_vocal_word_timings
 from studio_composer    import compose_studio_reel
 
-MAKE_WEBHOOK_URL = os.getenv("MAKE_WEBHOOK_URL") or "https://hook.eu1.make.com/yqhf6mg4ddetqk5altuoraocg4r6esth"
-DOWNLOAD_DIR     = os.path.join(os.path.dirname(__file__), "downloads")
-REEL_DURATION    = 28.0
+MAKE_WEBHOOK_URL   = os.getenv("MAKE_WEBHOOK_URL") or "https://hook.eu1.make.com/yqhf6mg4ddetqk5altuoraocg4r6esth"
+DOWNLOAD_DIR       = os.path.join(os.path.dirname(__file__), "downloads")
+LAST_POST_TS_FILE  = os.path.join(os.path.dirname(__file__), "last_post_ts.txt")
+MIN_POST_GAP_HOURS = float(os.getenv("MIN_POST_GAP_HOURS", "5.0"))
+REEL_DURATION      = 28.0
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -104,20 +106,57 @@ def upload_to_catbox(file_path: str) -> str:
     )
 
 
-def post_to_instagram(public_video_url: str, caption: str):
+def _check_post_cooldown() -> bool:
+    """Prevents burst back-to-back uploads when delayed GitHub Actions runs pile up."""
+    if os.getenv("FORCE_POST", "").strip() == "1":
+        return True
+    if not os.path.exists(LAST_POST_TS_FILE):
+        return True
+    try:
+        with open(LAST_POST_TS_FILE, "r", encoding="utf-8") as f:
+            last_ts = float(f.read().strip())
+        elapsed_h = (time.time() - last_ts) / 3600.0
+        if elapsed_h < MIN_POST_GAP_HOURS:
+            print(
+                f"[Cooldown] Skipping post — last Reel posted {elapsed_h:.1f}h ago "
+                f"(min gap {MIN_POST_GAP_HOURS:.1f}h; set FORCE_POST=1 to override)."
+            )
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _record_post_timestamp():
+    try:
+        with open(LAST_POST_TS_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.0f}")
+    except OSError:
+        pass
+
+
+def post_to_instagram(public_video_url: str, caption: str) -> bool:
+    if not public_video_url or not public_video_url.startswith("http"):
+        raise RuntimeError(f"Refusing to post invalid video_url: {public_video_url!r}")
+    if not caption or len(caption.strip()) < 20:
+        raise RuntimeError("Refusing to post empty/truncated caption.")
     print("\n[Instagram] Sending to Make.com webhook…")
     res = requests.post(MAKE_WEBHOOK_URL, json={"video_url": public_video_url, "caption": caption}, timeout=30)
     print(f"[Instagram] Response: HTTP {res.status_code} — {res.text[:100]}")
     if res.status_code == 200:
         print("[Instagram] 🎉 Reel posted to Instagram!")
-    else:
-        print("[Instagram] ⚠ Webhook error. Check Make.com logs.")
+        return True
+    print("[Instagram] ⚠ Webhook error. Check Make.com logs.")
+    return False
 
 
 def run():
     print("\n" + "=" * 65)
-    print("  🎵 LYRIC REEL AUTOMATION — 28s Main Hook + Real Hinglish")
+    print("  🎵 LYRIC REEL AUTOMATION — 28s Main Hook + Smooth Hinglish")
     print("=" * 65 + "\n")
+
+    if not _check_post_cooldown():
+        return
 
     # ── 1-3. Pick fresh song, fetch lyrics & studio audio (self-healing retry) ──
     last = get_last_used_song()
@@ -163,7 +202,13 @@ def run():
     ai_query   = art.get("bg_search_query", "")
     ai_queries = art.get("bg_search_queries", [])
     pov_hook   = art.get("pov_hook", "")
-    caption    = art.get("caption", f"🎵 {song['title']} — {song.get('artist', '')}")
+    fallback_cap = (
+        f"Jiska naam dimaag mein aaya, usse bhej do ye 🤍\n\n"
+        f"Save for 2am & follow @sukun.lyrics for daily 28s lyric edits 🎧✨\n\n"
+        f"🎵 {song['title']} — {song.get('artist', '')}\n\n"
+        f"#sukunlyrics #hindilyrics #aestheticreels #lyricedit #reelsindia"
+    )
+    caption    = sanitize_caption(art.get("caption"), song["title"], song.get("artist", ""), fallback_cap)
 
     # ── 5. Fetch unused mood-matched BG video ─────────────────────────────────
     print("\n[5/7] Fetching unused mood-matched BG video…")
@@ -200,6 +245,7 @@ def run():
             bg_video_path = bg_path,
             audio_path    = audio_path,
             timed_words   = timed_words,
+            lyric_lines   = sync.get("lyric_lines"),
             start_sec     = chorus_start,
             total_sec     = REEL_DURATION,
             start_rgb     = start_rgb,
@@ -221,8 +267,9 @@ def run():
 
         # ── Upload + Post ─────────────────────────────────────────────────────
         public_url = upload_to_catbox(out)
-        post_to_instagram(public_url, caption)
-        save_last_used_song(song["title"])
+        if post_to_instagram(public_url, caption):
+            save_last_used_song(song["title"])
+            _record_post_timestamp()
     finally:
         if os.path.exists(out):
             try:

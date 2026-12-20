@@ -32,7 +32,7 @@ _yy, _xx = np.ogrid[:HEIGHT, :WIDTH]
 _nx = (_xx - WIDTH * 0.5) / (WIDTH * 0.5)
 _ny = (_yy - HEIGHT * 0.5) / (HEIGHT * 0.5)
 _r2 = np.clip(_nx * _nx * 0.72 + _ny * _ny * 0.50, 0.0, 1.4)
-_VIGNETTE = np.clip(1.10 - 0.45 * _r2, 0.46, 1.10).astype(np.float32)[:, :, None]
+_VIGNETTE = np.clip(1.12 - 0.36 * _r2, 0.56, 1.12).astype(np.float32)[:, :, None]
 
 
 def spring_ease(t: float) -> float:
@@ -112,6 +112,26 @@ def _draw_tight_word(mask: Image.Image, word: str, font, font_size: int):
         dm.text((int(start_x + gx), int(start_y)), ch, font=font, fill=(255, 255, 255))
 
 
+def _draw_soft_lyric_line(img: Image.Image, text: str, alpha_01: float, lyric_font):
+    """Renders calm, dreamy centered Hinglish lyric line(s) with smooth fade (no strobe/flash)."""
+    clean = _only_latin(text).lower().strip()
+    if not clean or alpha_01 <= 0.02:
+        return
+    draw = ImageDraw.Draw(img, "RGBA")
+    wrapped = textwrap.wrap(clean, width=26)[:2]
+    line_h = 62
+    y_center = 925 - ((len(wrapped) - 1) * line_h) // 2
+    txt_a = int(min(242, max(0, 242 * alpha_01)))
+    sh_a = int(min(175, max(0, 175 * alpha_01)))
+    for li, line_txt in enumerate(wrapped):
+        bb = lyric_font.getbbox(line_txt)
+        tw = bb[2] - bb[0]
+        lx = (WIDTH - tw) // 2 - bb[0]
+        ly = y_center + li * line_h - bb[1]
+        draw.text((lx + 3, ly + 3), line_txt, font=lyric_font, fill=(0, 0, 0, sh_a))
+        draw.text((lx, ly), line_txt, font=lyric_font, fill=(252, 250, 255, txt_a))
+
+
 def _draw_hud_overlay(
     img: Image.Image,
     t_sec: float,
@@ -153,10 +173,23 @@ def _draw_hud_overlay(
         draw.polygon([(tx, cy - 7), (tx, cy + 7), (tx + 12, cy)], fill=(255, 255, 255, 220))
         draw.text((px + pad_l - bb[0], py + 12 - bb[1]), label, font=hud_font, fill=(245, 245, 255, 210))
 
-    # 2. Delicate 1-line POV / aesthetic mood hook (lower-mid IG-safe zone y ~ 1295)
-    if pov_hook:
+    # 2. Delicate POV hook -> crossfades cleanly into save/send nudge in last 3.2s (zero overlap)
+    show_nudge = total_sec >= 8.0 and t_sec >= total_sec - 3.2
+    if show_nudge:
+        nudge_t = min(1.0, (t_sec - (total_sec - 3.2)) / 0.45)
+        nudge_txt = "save & send this to them"
+        bb_n = pov_font.getbbox(nudge_txt)
+        nw = bb_n[2] - bb_n[0]
+        nx = (WIDTH - nw) // 2 - bb_n[0]
+        ny = 1315 - bb_n[1]
+        draw.text((nx + 2, ny + 2), nudge_txt, font=pov_font, fill=(0, 0, 0, int(155 * nudge_t)))
+        draw.text((nx, ny), nudge_txt, font=pov_font, fill=(255, 246, 236, int(225 * nudge_t)))
+    elif pov_hook:
         clean_hook = _only_latin(pov_hook.lower())
         if clean_hook:
+            hook_alpha = 1.0
+            if total_sec >= 8.0 and t_sec >= total_sec - 3.6:
+                hook_alpha = max(0.0, ((total_sec - 3.2) - t_sec) / 0.4)
             wrapped = textwrap.wrap(clean_hook, width=36)[:2]
             line_h = 38
             y_start = 1315 - (len(wrapped) - 1) * (line_h // 2)
@@ -165,8 +198,8 @@ def _draw_hud_overlay(
                 tw = bb[2] - bb[0]
                 lx = (WIDTH - tw) // 2 - bb[0]
                 ly = y_start + li * line_h - bb[1]
-                draw.text((lx + 2, ly + 2), line_txt, font=pov_font, fill=(0, 0, 0, 150))
-                draw.text((lx, ly), line_txt, font=pov_font, fill=(248, 248, 255, 215))
+                draw.text((lx + 2, ly + 2), line_txt, font=pov_font, fill=(0, 0, 0, int(150 * hook_alpha)))
+                draw.text((lx, ly), line_txt, font=pov_font, fill=(248, 248, 255, int(215 * hook_alpha)))
 
     # 3. Soft bass-breathing halo aura behind equalizer (feathered rings, zero sharp border)
     ar, ag, ab = [int(max(60, min(255, c))) for c in accent_rgb]
@@ -242,11 +275,13 @@ def compose_studio_reel(
     song_title: str = "",
     artist: str = "",
     pov_hook: str = "",
+    lyric_lines: list = None,   # [{text, start, end}] — calm fade-in/out lines (zero flash)
     show_lyrics: bool = False,
     white_flash: bool = False,
 ) -> str:
 
     timed_words = timed_words or []
+    lyric_lines = lyric_lines or []
     start_rgb = start_rgb or [22, 32, 95]
     end_rgb   = end_rgb   or [215, 115, 75]
 
@@ -311,9 +346,10 @@ def compose_studio_reel(
         "-i", audio_path,
         "-af", audio_fade,
         "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+        "-profile:v", "high", "-level", "4.0",
         "-maxrate", "8M", "-bufsize", "16M",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
         "-t", str(total_sec),
         "-shortest",
         "-movflags", "+faststart",
@@ -338,7 +374,8 @@ def compose_studio_reel(
         return _font_cache[size]
 
     hud_font   = get_font(25)
-    pov_font   = get_font(29)
+    pov_font   = get_font(30)
+    lyric_font = get_font(48)
     small_font = get_font(20)
     beat_arr = np.array(beat_env if beat_env and len(beat_env) >= total_frames else [0.35] * total_frames, dtype=np.float32)
     voc_arr  = np.array(vocal_env if vocal_env and len(vocal_env) >= total_frames else [0.40] * total_frames, dtype=np.float32)
@@ -350,13 +387,16 @@ def compose_studio_reel(
     w_mid       = np.empty((HEIGHT, WIDTH), dtype=np.float32)
     w_hi        = np.empty((HEIGHT, WIDTH), dtype=np.float32)
     rgb_f       = np.empty((HEIGHT, WIDTH, 3), dtype=np.float32)
+    lum_mul     = np.empty((HEIGHT, WIDTH), dtype=np.float32)
     rgb_arr     = np.empty((HEIGHT, WIDTH, 3), dtype=np.uint8)
     scratch_i16 = np.empty((HEIGHT, WIDTH, 3), dtype=np.int16)
     half_noise  = np.empty((HEIGHT // 2, WIDTH // 2, 1), dtype=np.int16)
 
     print(f"[Studio] Compositing {total_frames} frames ({total_sec:.0f}s @ {FPS}fps) directly to FFmpeg stream…")
     w_ptr = 0
+    l_ptr = 0
     num_words = len(timed_words)
+    num_lines = len(lyric_lines)
     cut_frames = {total_frames // 3, (2 * total_frames) // 3}
     dissolve_frames = 10  # 0.33s smooth cross-dissolve on scene jumps
     dissolve_left = 0
@@ -427,18 +467,19 @@ def compose_studio_reel(
             voc_smooth  = 0.78 * voc_smooth + 0.22 * voc_val
             aura_gain = 1.0 + 0.05 * (beat_smooth - 0.35)
 
-            # Video fade-in (0.4s) & fade-out (0.6s) for smooth reel looping
+            # Full brightness from Frame 0 (instant 0-1s scroll-stop!); gentle 0.5s tail fade-out for smooth loop
             fade_mul = 1.0
-            if t_sec < 0.4:
-                fade_mul = t_sec / 0.4
-            elif t_sec > total_sec - 0.6:
-                fade_mul = max(0.0, (total_sec - t_sec) / 0.6)
+            if t_sec > total_sec - 0.5:
+                fade_mul = max(0.0, (total_sec - t_sec) / 0.5)
 
+            np.multiply(raw_arr, 0.78, out=lum_mul)
+            lum_mul += 0.22
+            lum_mul *= aura_gain * fade_mul
             for ch_i in range(3):
                 np.multiply(w_sh, sh_c[ch_i], out=rgb_f[:, :, ch_i])
                 rgb_f[:, :, ch_i] += w_mid * mid_c[ch_i]
                 rgb_f[:, :, ch_i] += w_hi * hi_c[ch_i]
-                rgb_f[:, :, ch_i] *= (0.14 + 0.86 * raw_arr) * aura_gain * fade_mul
+                rgb_f[:, :, ch_i] *= lum_mul
 
             rgb_f *= _VIGNETTE
             np.clip(rgb_f, 0, 255, out=rgb_f)
@@ -497,6 +538,15 @@ def compose_studio_reel(
             elif abs(f_idx - half_frame) <= 1 and white_flash:
                 small = frame_img.resize((WIDTH // 18, HEIGHT // 18), resample=Image.Resampling.NEAREST)
                 frame_img = small.resize((WIDTH, HEIGHT), resample=Image.Resampling.NEAREST)
+
+            if not show_lyrics and lyric_lines:
+                while l_ptr < num_lines and lyric_lines[l_ptr]["end"] < t_sec:
+                    l_ptr += 1
+                if l_ptr < num_lines and lyric_lines[l_ptr]["start"] <= t_sec <= lyric_lines[l_ptr]["end"]:
+                    ln = lyric_lines[l_ptr]
+                    fade_in = min(1.0, (t_sec - ln["start"]) / 0.28)
+                    fade_out = min(1.0, (ln["end"] - t_sec) / 0.28)
+                    _draw_soft_lyric_line(frame_img, ln["text"], min(fade_in, fade_out), lyric_font)
 
             _draw_hud_overlay(
                 frame_img, t_sec, total_sec, t_progress, beat_smooth, voc_smooth,

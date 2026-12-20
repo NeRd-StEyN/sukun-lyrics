@@ -33,6 +33,8 @@ AVOID_WORDS = (
     "karaoke", "instrumental", "mashup", "ringtone", "status", "whatsapp",
     "female version", "male version", "reprise", "sped up", "nightcore",
     "bass boosted", "#video", " x ", "live", "acoustic", "concert", "dj ",
+    "edm", "mix", "flip", "bootleg", "drill", "trap", "club", "remake",
+    "tribute", "parody", "mash", "house mix", "version",
 )
 PREFER_WORDS = ("official audio", "full audio", "lyrical", "lyrics", "full song", "audio")
 OFFICIAL_LABELS = (
@@ -97,6 +99,13 @@ def _score_candidate(
 
     if song_title:
         st_l = song_title.lower().strip()
+        st_tokens = [t for t in re.findall(r"[a-z0-9]+", st_l) if len(t) >= 2]
+        cand_tokens = set(re.findall(r"[a-z0-9]+", title_l))
+        if st_tokens:
+            overlap = sum(1 for t in st_tokens if t in cand_tokens) / len(st_tokens)
+            if overlap < 0.6:
+                return -999.0
+            score += overlap * 50.0
         if title_l == st_l:
             score += 90.0
         elif title_l.startswith(st_l + " (") or st_l in title_l:
@@ -205,6 +214,8 @@ def _try_jiosaavn_direct(query: str, target_duration: float, dst_mp3: str, ffmpe
         artists = ", ".join(filter(None, [item.get("primary_artists", ""), item.get("singers", "")]))
         label = item.get("label", "")
         sc = _score_candidate(title, artists, label, dur, target_duration, song_title, artist)
+        if sc < 0:
+            continue
         cands.append((sc, dur, title, label, enc))
 
     for sc, dur, title, label, enc in sorted(cands, key=lambda x: x[0], reverse=True)[:3]:
@@ -248,6 +259,8 @@ def _try_jiosaavn_mirror(query: str, target_duration: float, dst_mp3: str, ffmpe
         artists = ", ".join(a.get("name", "") for a in primary if isinstance(a, dict))
         label = item.get("label", "")
         sc = _score_candidate(title, artists, label, dur, target_duration, song_title, artist)
+        if sc < 0:
+            continue
         cands.append((sc, dur, title, label, dls))
 
     for sc, dur, title, label, dls in sorted(cands, key=lambda x: x[0], reverse=True)[:3]:
@@ -279,7 +292,8 @@ def _try_dailymotion_or_soundcloud(query: str, target_duration: float, output_te
                     continue
                 title = item.get("title", "")
                 sc = _score_candidate(title, "", "", dur, target_duration, song_title, artist)
-                candidates.append((sc, f"https://www.dailymotion.com/video/{item['id']}", f"DM:{item['id']}"))
+                if sc >= 0:
+                    candidates.append((sc, f"https://www.dailymotion.com/video/{item['id']}", f"DM:{item['id']}"))
     except Exception:
         pass
 
@@ -307,7 +321,8 @@ def _try_dailymotion_or_soundcloud(query: str, target_duration: float, output_te
             if target_duration and abs(dur - target_duration) > 35.0:
                 continue
             sc = _score_candidate(title, uploader, "", dur, target_duration, song_title, artist)
-            candidates.append((sc, web_url, f"SC:{vid_id}"))
+            if sc >= 0:
+                candidates.append((sc, web_url, f"SC:{vid_id}"))
     except Exception:
         pass
 
